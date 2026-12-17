@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Kapı süsü görselinden renk başına bir STL üretir.
+Kullanım: python kapi_susu_stl.py gorsel.png --genislik 250
+Gerekenler: pip install numpy opencv-python-headless"""
+import argparse, os
+import cv2
+import numpy as np
+
+# Kapıyı gösteren iç boşlukların ve askı deliklerinin konumu (görselin 0-1 oranı).
+# Bu değerler yalnızca bu görsel içindir.
+BOSLUKLAR = [(600/1199, 380/1312), (600/1199, 712/1312), (600/1199, 962/1312)]
+DELIKLER = [(455/1199, 150/1312), (760/1199, 150/1312)]
+
+def renk_maskeleri(img):
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    h, s, v = cv2.split(hsv)
+    siyah = v < 90
+
+    # Dış siluet: siyah kenarlığın çevrelediği alan
+    k = cv2.morphologyEx(siyah.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    cnts, _ = cv2.findContours(k, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    govde = np.zeros_like(k)
+    cv2.drawContours(govde, [max(cnts, key=cv2.contourArea)], -1, 1, -1)
+
+    # Kapının göründüğü boşlukları çıkar
+    _, etiket = cv2.connectedComponents((~siyah).astype(np.uint8), connectivity=4)
+    H, W = siyah.shape
+    for x, y in BOSLUKLAR:
+        e = etiket[int(y*H), int(x*W)]
+        if e:
+            govde[etiket == e] = 0
+
+    ic = (govde > 0) & ~siyah
+    sari = ic & (h >= 12) & (h < 35) & (s > 120)
+    yesil = ic & (h >= 35) & (h < 90) & (s > 90)
+    acik = ic & (s <= 90) & (v > 150)
+    krem = acik & (s >= 12)
+    beyaz = acik & (s < 12)
+    return {"siyah_taban": govde > 0, "sari": sari, "yesil": yesil,
+            "beyaz": beyaz, "krem": krem}
+
+def temizle(m):
+    m = cv2.medianBlur(m.astype(np.uint8), 3)
+    n, et, st, _ = cv2.connectedComponentsWithStats(m, connectivity=4)
+    m[np.isin(et, np.where(st[:, cv2.CC_STAT_AREA] < 12)[0])] = 0
+    # Köşeden değen pikselleri birleştir (manifold olmayan kenarları önler)
+    while True:
+        a, b, c, d = m[:-1, :-1], m[:-1, 1:], m[1:, :-1], m[1:, 1:]
+        k1 = (a & d & (1-b) & (1-c)).astype(bool)
+        k2 = (b & c & (1-a) & (1-d)).astype(bool)
+        if not (k1.any() or k2.any()):
+            return m.astype(bool)
+        b[k1] = 1
+        a[k2] = 1
+
+def stl_yaz(yol, m, px, z0, z1):
+    m = np.pad(m, 1)
+    H = m.shape[0]
+    ucgenler = []
+
+    def dortgen(secim, koseler):
+        r, c = np.nonzero(secim)
+        if not len(r):
+            return
+        q = np.empty((len(r), 4, 3), np.float32)
+        for i, (dx, dy, z) in enumerate(koseler):
+            q[:, i, 0] = (c + dx) * px
+            q[:, i, 1] = (H - r - 1 + dy) * px
+            q[:, i, 2] = z
+        ucgenler.append(q[:, [0, 1, 2]])
+        ucgenler.append(q[:, [0, 2, 3]])
+
+    dortgen(m, [(0,0,z1), (1,0,z1), (1,1,z1), (0,1,z1)])            # üst
+    dortgen(m, [(0,0,z0), (0,1,z0), (1,1,z0), (1,0,z0)])            # alt
+    dortgen(m & ~np.roll(m, 1, 1),  [(0,0,z0), (0,0,z1), (0,1,z1), (0,1,z0)])  # sol
+    dortgen(m & ~np.roll(m, -1, 1), [(1,0,z0), (1,1,z0), (1,1,z1), (1,0,z1)])  # sağ
+    dortgen(m & ~np.roll(m, 1, 0),  [(0,1,z0), (0,1,z1), (1,1,z1), (1,1,z0)])  # arka
+    dortgen(m & ~np.roll(m, -1, 0), [(0,0,z0), (1,0,z0), (1,0,z1), (0,0,z1)])  # ön
+
+    t = np.concatenate(ucgenler)
+    n = np.cross(t[:, 1]-t[:, 0], t[:, 2]-t[:, 0])
+    n /= np.linalg.norm(n, axis=1, keepdims=True)
+    kayit = np.zeros(len(t), dtype=[("n","<f4",3), ("v","<f4",(3,3)), ("a","<u2")])
+    kayit["n"], kayit["v"] = n, t
+    with open(yol, "wb") as f:
+        f.write(b"\0"*80)
+        f.write(np.uint32(len(t)).tobytes())
+        f.write(kayit.tobytes())
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("gorsel")
+    p.add_argument("--genislik", type=float, default=250, help="parça genişliği (mm)")
+    p.add_argument("--taban", type=float, default=3.0)
+    p.add_argument("--kabartma", type=float, default=1.6)
+    p.add_argument("--cozunurluk", type=float, default=0.5, help="mm/piksel")
+    p.add_argument("--cikti", default="stl")
+    a = p.parse_args()
+
+    img = cv2.imread(a.gorsel)
+    if img is None:
+        raise SystemExit("Görsel okunamadı: " + a.gorsel)
+    maskeler = renk_maskeleri(img)
+
+    ys, xs = np.nonzero(maskeler["siyah_taban"])
+    y0, y1, x0, x1 = ys.min(), ys.max()+1, xs.min(), xs.max()+1
+    W = round(a.genislik / a.cozunurluk)
+    H = round(W * (y1-y0) / (x1-x0))
+    os.makedirs(a.cikti, exist_ok=True)
+    onizleme = np.full((H, W, 3), 200, np.uint8)
+    bgr = {"siyah_taban": (20,20,20), "sari": (0,205,255), "yesil": (40,170,50),
+           "beyaz": (255,255,255), "krem": (210,232,248)}
+
+    for ad, m in maskeler.items():
+        m = cv2.resize(m[y0:y1, x0:x1].astype(np.uint8)*255, (W, H),
+                       interpolation=cv2.INTER_AREA) > 127
+        if ad == "siyah_taban":
+            for x, y in DELIKLER:
+                merkez = (int((x*img.shape[1]-x0)*W/(x1-x0)), int((y*img.shape[0]-y0)*H/(y1-y0)))
+                delik = np.zeros((H, W), np.uint8)
+                cv2.circle(delik, merkez, round(2.25/a.cozunurluk), 1, -1)
+                m &= delik == 0
+            taban = m
+        m = temizle(m) & temizle(taban)
+        z0, z1 = (0, a.taban) if ad == "siyah_taban" else (a.taban, a.taban+a.kabartma)
+        stl_yaz(os.path.join(a.cikti, ad + ".stl"), m, a.cozunurluk, z0, z1)
+        onizleme[m] = bgr[ad]
+    cv2.imwrite(os.path.join(a.cikti, "onizleme.png"), onizleme)
+    print(f"Tamam: {a.genislik:.0f} x {H*a.cozunurluk:.0f} mm -> {a.cikti}/")
+
+if __name__ == "__main__":
+    main()
